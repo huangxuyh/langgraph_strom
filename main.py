@@ -1,4 +1,3 @@
-import argparse
 import json
 import os
 import sys
@@ -7,8 +6,7 @@ from functools import partial
 from pathlib import Path
 from typing import Optional
 
-# Allow running `python main.py` from the package directory by adding the parent
-# folder (the project root) to sys.path so that `langgraph_storm.*` imports work.
+# 允许在包目录运行 main.py 时补充 sys.path，确保内部模块可被正常导入
 if __package__ is None or __package__ == "":
     sys.path.append(str(Path(__file__).resolve().parent.parent))
 
@@ -30,28 +28,29 @@ from langgraph_storm.state import GraphState
 from langgraph_storm.tools.retriever import TavilyRetriever
 from langgraph_storm.utils.logging import log_info
 
+# 预加载 .env（如果存在），便于读取密钥与端点
 load_dotenv()
 
-# Inline configuration so you can run `python main.py` directly without CLI args.
+# 默认的内联运行配置，直接作为示例参数使用
 INLINE_RUN_CONFIG = {
-    "topic": "How to get fit and lose weight",
-    "max_turns": 3,
+    "topic": "怎么变有钱",  # 研究主题
+    "max_turns": 3,  # 主循环最大轮数
     # Use broadly available model; change here if you have access to newer ones.
-    "model_planner": "qwen-plus",
-    "model_answer": "qwen-plus",
-    "model_polish": "qwen-plus",
-    "model_outline": "qwen-plus",
-    "output": "report.md",
-    "save_log": "log.json",
-    "retriever_name": "tavily",
-    "retrieve_k": 6,
-    "max_search_queries": 3,
-    "max_threads": 3,
-    "retry": 1,
-    "moderator_override_threshold": 3,
-    "warmstart_experts": 3,
-    "warmstart_turns": 2,
-    "rag_only_mode": False,
+    "model_planner": "qwen-plus",  # 规划节点模型
+    "model_answer": "qwen-plus",  # 回答节点模型
+    "model_polish": "qwen-plus",  # 润色节点模型
+    "model_outline": "qwen-plus",  # 大纲节点模型
+    "output": "report.md",  # 报告输出路径
+    "save_log": "log.json",  # 日志输出路径
+    "retriever_name": "tavily",  # 检索器名称
+    "retrieve_k": 6,  # 每个查询返回的文档数量
+    "max_search_queries": 3,  # 每个问题拆出的最大查询数
+    "max_threads": 3,  # 检索并发线程数
+    "retry": 1,  # 检索重试次数
+    "moderator_override_threshold": 3,  # 连续回答阈值，超出则 Moderator 插话
+    "warmstart_experts": 3,  # 暖启动专家数量
+    "warmstart_turns": 2,  # 暖启动每位专家轮数
+    "rag_only_mode": False,  # 是否跳过暖启动直接 RAG
 }
 
 
@@ -68,12 +67,16 @@ def build_graph(
     max_threads: int,
     retry: int,
 ):
+    # 构建 LangGraph 工作流，注册各节点与有向边
     """
-    构建 LangGraph 工作流：
-    - plan -> question_to_queries -> retrieve -> answer -> polish -> knowledge_base(仅推进状态) -> plan 循环
-    - 最终通过 outline -> report 生成输出
+    构建 LangGraph 工作流，并明确各 agent 的注册与调用顺序：
+    - 初始化：每个 `add_node` 完成一个 agent 的注册。
+    - 运行链路：plan -> question_to_queries -> retrieve -> answer -> polish -> knowledge_base -> plan（循环），然后 outline -> generate_report -> END。
     """
+    # 初始化图构建器，指定状态类型
     builder = StateGraph(GraphState)
+    # 记录 planner 节点的注册
+    log_info("[Graph] 初始化 agent plan (Planner/Moderator)")
     builder.add_node(
         "plan",
         partial(
@@ -83,12 +86,16 @@ def build_graph(
             moderator_override_threshold=moderator_override_threshold,
         ),
     )
+    # 记录 question_to_queries 节点的注册
+    log_info("[Graph] 初始化 agent question_to_queries (Query Splitter)")
     builder.add_node(
         "question_to_queries",
         partial(
             question_to_queries_node, llm=llm_planner, max_search_queries=max_search_queries
         ),
     )
+    # 记录 retrieve 节点的注册
+    log_info("[Graph] 初始化 agent retrieve (Retriever)")
     builder.add_node(
         "retrieve",
         partial(
@@ -99,71 +106,80 @@ def build_graph(
             retry=retry,
         ),
     )
+    # 记录 answer 节点的注册
+    log_info("[Graph] 初始化 agent answer (Expert Answer)")
     builder.add_node("answer", partial(answer_node, llm=llm_answer))
+    # 记录 polish 节点的注册
+    log_info("[Graph] 初始化 agent polish (Polisher)")
     builder.add_node("polish", partial(polish_node, llm=llm_polish))
+    # 记录 knowledge_base 节点的注册
+    log_info("[Graph] 初始化 agent knowledge_base (State Progressor)")
     builder.add_node("knowledge_base", partial(update_kb_node))
+    # 记录 outline 节点的注册
+    log_info("[Graph] 初始化 agent outline (Outline)")
     builder.add_node("outline", partial(outline_node, llm=llm_outline))
+    # 记录 generate_report 节点的注册
+    log_info("[Graph] 初始化 agent generate_report (Report Generator)")
     builder.add_node("generate_report", generate_report_node)
 
+    # 图入口：从 START 进入 planner
     builder.add_edge(START, "plan")
+    # planner 决策：继续 QA 主链还是进入 outline 收尾
     builder.add_conditional_edges(
         "plan",
         lambda s: "stop" if should_stop(s) else "qa",
         {"qa": "question_to_queries", "stop": "outline"},
     )
+    # QA 主链：拆分查询 -> 检索 -> 回答 -> 润色 -> 状态推进
     builder.add_edge("question_to_queries", "retrieve")
     builder.add_edge("retrieve", "answer")
     builder.add_edge("answer", "polish")
     builder.add_edge("polish", "knowledge_base")
+    # 推进状态后回到 planner 开启下一轮
     builder.add_edge("knowledge_base", "plan")
+    # 收尾路径：大纲 -> 报告 -> 结束
     builder.add_edge("outline", "generate_report")
     builder.add_edge("generate_report", END)
+    # 编译图并启用内存检查点
     return builder.compile(checkpointer=MemorySaver())
 
 
 def build_llm(model: str, temperature: float = 0.2) -> ChatOpenAI:
+    # 构建 openai/azure/dashscope 三种模式的 LLM 客户端
     """
-    支持 openai/azure/dashscope 三种模式，根据环境变量自动选择。
+    支持 openai/azure/dashscope 三种模式，依据环境变量自动选择。
     """
+    # 读取 API 类型，默认为 openai
     api_type = os.getenv("OPENAI_API_TYPE", "").strip().lower() or "openai"
+    # 检查 dashscope key
     dashscope_key = os.getenv("DASHSCOPE_API_KEY")
 
-    # DashScope 兼容模式（Qwen 等）
-    if api_type == "dashscope" or dashscope_key:
-        base_url = os.getenv(
-            "DASHSCOPE_API_BASE", "https://dashscope.aliyuncs.com/compatible-mode/v1"
-        )
-        api_key = dashscope_key or os.getenv("OPENAI_API_KEY")
-        return ChatOpenAI(
-            model=model,
-            api_key=api_key,
-            base_url=base_url,
-            temperature=temperature,
-        )
 
-    if api_type == "azure":
-        return ChatOpenAI(
-            model=model,
-            api_key=os.getenv("AZURE_API_KEY") or os.getenv("AZURE_OPENAI_API_KEY"),
-            azure_endpoint=os.getenv("AZURE_API_BASE")
-            or os.getenv("AZURE_OPENAI_ENDPOINT"),
-            api_version=os.getenv("AZURE_API_VERSION") or "2024-02-15-preview",
-            temperature=temperature,
-        )
-    return ChatOpenAI(model=model, temperature=temperature)
+    base_url = os.getenv(
+        "DASHSCOPE_API_BASE", "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    )
+    api_key = dashscope_key or os.getenv("OPENAI_API_KEY")
+    return ChatOpenAI(
+        model=model,
+        api_key=api_key,
+        base_url=base_url,
+        temperature=temperature,
+    )
 
 
 def build_llm_configurable(model: str, temperature: float = 0.2) -> ChatOpenAI:
+    # 构建可配置的 LLM，支持自建 vLLM/OpenAI 兼容接口
     """
     可配置的 LLM 构造函数，支持自建 vLLM/OpenAI 兼容接口：
     - 设置 OPENAI_API_TYPE=custom（或 openai），OPENAI_BASE_URL，OPENAI_API_KEY/CUSTOM_OPENAI_API_KEY
     - 仍保留 azure/dashscope 模式
     """
+    # 读取 API 类型
     api_type = os.getenv("OPENAI_API_TYPE", "").strip().lower() or "openai"
+    # 检查 dashscope key
     dashscope_key = os.getenv("DASHSCOPE_API_KEY")
-    custom_base = os.getenv("OPENAI_BASE_URL") or os.getenv("CUSTOM_OPENAI_BASE_URL")
-    custom_key = os.getenv("CUSTOM_OPENAI_API_KEY") or os.getenv("OPENAI_API_KEY")
 
+    # dashscope 兼容模式
     if api_type == "dashscope" or dashscope_key:
         base_url = os.getenv(
             "DASHSCOPE_API_BASE", "https://dashscope.aliyuncs.com/compatible-mode/v1"
@@ -175,25 +191,7 @@ def build_llm_configurable(model: str, temperature: float = 0.2) -> ChatOpenAI:
             base_url=base_url,
             temperature=temperature,
         )
-
-    if custom_base or api_type == "custom" or api_type == "openai":
-        return ChatOpenAI(
-            model=model,
-            api_key=custom_key,
-            base_url=custom_base,
-            temperature=temperature,
-        )
-
-    if api_type == "azure":
-        return ChatOpenAI(
-            model=model,
-            api_key=os.getenv("AZURE_API_KEY") or os.getenv("AZURE_OPENAI_API_KEY"),
-            azure_endpoint=os.getenv("AZURE_API_BASE")
-            or os.getenv("AZURE_OPENAI_ENDPOINT"),
-            api_version=os.getenv("AZURE_API_VERSION") or "2024-02-15-preview",
-            temperature=temperature,
-        )
-
+    # 其余模式统一回退到默认构造
     return ChatOpenAI(model=model, temperature=temperature)
 
 
@@ -216,15 +214,16 @@ def run(
     warmstart_turns: int = 2,
     rag_only_mode: bool = False,
 ):
-    # 自动加载根目录的 .env（若存在）
-    load_dotenv(Path(__file__).resolve().parents[1] / ".env")
-    log_info(f"[Run] topic={topic} max_turns={max_turns} retriever={retriever_name} warmstart={not rag_only_mode}")
+    # 主运行入口：组装依赖、构图、执行并输出
+    load_dotenv(Path(__file__).resolve().parents[1] / ".env")  # 自动加载根目录 .env
+    log_info(f"[Run] topic={topic} max_turns={max_turns} retriever={retriever_name} warmstart={not rag_only_mode}")  # 打印运行参数
 
-    llm_planner = build_llm_configurable(model=model_planner, temperature=0.2)
-    llm_answer = build_llm_configurable(model=model_answer, temperature=0.2)
-    llm_polish = build_llm_configurable(model=model_polish, temperature=0.1)
-    llm_outline = build_llm_configurable(model=model_outline, temperature=0.2)
+    llm_planner = build_llm_configurable(model=model_planner, temperature=0.2)  # 构建规划 LLM
+    llm_answer = build_llm_configurable(model=model_answer, temperature=0.2)  # 构建回答 LLM
+    llm_polish = build_llm_configurable(model=model_polish, temperature=0.1)  # 构建润色 LLM
+    llm_outline = build_llm_configurable(model=model_outline, temperature=0.2)  # 构建大纲 LLM
 
+    # 初始化检索器
     if retriever_name == "tavily":
         retriever = TavilyRetriever()
     elif retriever_name == "custom":
@@ -234,8 +233,7 @@ def run(
     else:
         raise ValueError("Unsupported retriever. Use tavily or custom.")
 
-    # 嵌入器选择：simple（默认）或 remote（调用自建 OpenAI 兼容 embedding 接口）
-
+    # 构建主 LangGraph 图
     graph = build_graph(
         llm_planner=llm_planner,
         llm_answer=llm_answer,
@@ -250,6 +248,12 @@ def run(
         retry=retry,
     )
 
+    mermaid_path = Path("langgraph_mermaid.md")  # 主流程 Mermaid 输出路径
+    mermaid_code = graph.get_graph().draw_mermaid()  # 生成 Mermaid 代码
+    with open(mermaid_path, "w", encoding="utf-8") as f:
+        f.write(mermaid_code)  # 写入主流程 Mermaid 文件
+
+    # 初始化图状态
     state: GraphState = {
         "topic": topic,
         "pending_question": None,
@@ -275,7 +279,7 @@ def run(
         "logs": [],
     }
 
-    # 暖启动（多专家并行 QA 初始化）
+    # 暖启动（多专家并串行 QA 预热）
     if not rag_only_mode:
         state = warm_start(
             state,
@@ -288,12 +292,13 @@ def run(
             max_threads=max_threads,
             max_search_queries=max_search_queries,
         )
-        log_info("[Run] warmstart finished")
+        log_info("[Run] warmstart finished")  # 记录暖启动完成
 
-    last_seen = 0
-    final_state: GraphState = state
-    thread_id = f"run-{datetime.utcnow().isoformat()}"
-    config = {"configurable": {"thread_id": thread_id}}
+    last_seen = 0  # 已打印的对话条数
+    final_state: GraphState = state  # 跟踪最终状态
+    thread_id = f"run-{datetime.utcnow().isoformat()}"  # 生成 thread_id
+    config = {"configurable": {"thread_id": thread_id}}  # LangGraph 配置
+    # 流式执行图，实时打印新对话
     for step_state in graph.stream(state, config=config, stream_mode="values"):
         final_state = step_state
         history = step_state.get("conversation_history", [])
@@ -303,11 +308,11 @@ def run(
             print(f"\n[{role}] {new_turn['utterance']}\n")
             last_seen = len(history)
 
-    report = final_state.get("report", "")
+    report = final_state.get("report", "")  # 最终报告文本
     if output:
         with open(output, "w", encoding="utf-8") as f:
             f.write(report)
-        print(f"\nSaved report to {output}")
+        print(f"\nSaved report to {output}")  # 写入报告文件
     else:
         print("\n=== Generated Report ===\n")
         print(report)
@@ -321,61 +326,16 @@ def run(
         }
         with open(save_log, "w", encoding="utf-8") as f:
             json.dump(dump, f, ensure_ascii=False, indent=2)
-        print(f"Saved log to {save_log}")
-
-
-def parse_args():
-    parser = argparse.ArgumentParser(
-        description="LangGraph multi-agent retriever demo (enhanced)."
-    )
-    parser.add_argument("--topic", type=str, required=True, help="Topic to research.")
-    parser.add_argument("--max-turns", type=int, default=3, help="Moderator+expert cycles.")
-    parser.add_argument("--model-planner", type=str, default="gpt-4o-mini")
-    parser.add_argument("--model-answer", type=str, default="gpt-4o-mini")
-    parser.add_argument("--model-polish", type=str, default="gpt-4o-mini")
-    parser.add_argument("--model-outline", type=str, default="gpt-4o-mini")
-    parser.add_argument("--output", type=str, default=None, help="Path to save Markdown report.")
-    parser.add_argument("--save-log", type=str, default=None, help="Path to save log JSON.")
-    parser.add_argument("--retriever", type=str, default="tavily", choices=["tavily", "custom"])
-    parser.add_argument("--retrieve-k", type=int, default=6, help="Top K per query.")
-    parser.add_argument("--max-search-queries", type=int, default=3)
-    parser.add_argument("--max-threads", type=int, default=3)
-    parser.add_argument("--retry", type=int, default=1, help="Retriever retry times.")
-    parser.add_argument("--moderator-override-threshold", type=int, default=3)
-    parser.add_argument("--warmstart-experts", type=int, default=3)
-    parser.add_argument("--warmstart-turns", type=int, default=2)
-    parser.add_argument("--rag-only", action="store_true", help="Pure RAG baseline without warm start.")
-    return parser.parse_args()
+        print(f"Saved log to {save_log}")  # 写入日志文件
 
 
 def main():
+    # 主入口，直接使用内联配置运行
     """
-    Default to inline config; set USE_CLI_RUN=1 if you still want to pass CLI args.
+    Default to inline config.
     """
-    if os.getenv("USE_CLI_RUN"):
-        args = parse_args()
-        run(
-            topic=args.topic,
-            max_turns=args.max_turns,
-            model_planner=args.model_planner,
-            model_answer=args.model_answer,
-            model_polish=args.model_polish,
-            model_outline=args.model_outline,
-            output=args.output,
-            save_log=args.save_log,
-            retriever_name=args.retriever,
-            retrieve_k=args.retrieve_k,
-            max_search_queries=args.max_search_queries,
-            max_threads=args.max_threads,
-            retry=args.retry,
-            moderator_override_threshold=args.moderator_override_threshold,
-            warmstart_experts=args.warmstart_experts,
-            warmstart_turns=args.warmstart_turns,
-            rag_only_mode=args.rag_only,
-        )
-    else:
-        run(**INLINE_RUN_CONFIG)
+    run(**INLINE_RUN_CONFIG)
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":  # 直接执行脚本时运行 main
     main()

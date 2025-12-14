@@ -10,14 +10,16 @@ def retrieve_node(
     max_threads: int = 3,
     retry: int = 1,
 ) -> GraphState:
-    """执行检索，支持并行与重试。"""
-    if not state.get("queries"):
+    """执行检索，支持并发与重试，结果写入状态。"""
+    if not state.get("queries"):  # 无查询则直接返回
         return state
-    log_info(f"Retrieving for queries={state['queries']} k={k} threads={max_threads} retry={retry}")
+    log_info(
+        f"[Node:retrieve] 调用，queries={state['queries']} k={k} threads={max_threads} retry={retry}"
+    )
     docs = retriever.retrieve(
         state["queries"], k=k, max_threads=max_threads, retry=retry
-    )
-    state["retrieved"] = [d.to_dict() for d in docs]
-    titles = [d.title for d in docs]
-    log_info(f"Retrieved {len(docs)} docs. Titles: {titles}")
-    return state
+    )  # 调用检索器
+    state["retrieved"] = [d.to_dict() for d in docs]  # 保存检索结果
+    titles = [d.title for d in docs]  # 收集标题用于日志
+    log_info(f"[Node:retrieve] 完成，docs={len(docs)} titles={titles}")
+    return state  # 返回状态
